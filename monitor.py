@@ -43,9 +43,9 @@ def blockers(home):
         if not names:
             reasons.append("Waiting for process list")
         reasons.extend("External " + name for name in outside_builds(names.splitlines()))
-        if any("/Unity.app/Contents/MacOS/Unity " in line and "-batchmode" in line
-               for line in read("/bin/ps", "-axo", "args=").splitlines()
-               if line.strip().split(" ", 1)[0].endswith("/Unity")):
+        if "/Unity.app/Contents/MacOS/Unity" in names and any(
+                "/Unity.app/Contents/MacOS/Unity " in line and "-batchmode" in line
+                for line in read("/bin/ps", "-axo", "args=").splitlines()):
             reasons.append("External Unity batch")
         if os.getloadavg()[0] > 2 * (os.cpu_count() or 1):
             reasons.append("High one-minute load")
@@ -87,15 +87,17 @@ def processes(jobs):
     groups = {}
     owners = {j["pgid"]: j["project"] + " · " + j["agent"] for j in jobs if j["pgid"]}
     helpers = {}
-    for line in read("ps", "-axo", "pid=,ppid=,pgid=,pcpu=,rss=,comm=").splitlines():
+    for line in read("ps", "-axo", "ppid=,pgid=,pcpu=,rss=,state=,comm=").splitlines():
         fields = line.split(None, 5)
         if len(fields) != 6:
             continue
-        pid, parent, group, cpu, rss, path = fields
+        parent, group, cpu, rss, state, path = fields
         name = Path(path).name.strip("()")[:40]
         if name in {"node", "uv", "Python", "node_repl", "python3.14", "python3.13"}:
             key = (name, int(parent) == 1)
-            helpers[key] = helpers.get(key, 0) + 1
+            info = helpers.setdefault(key, {"name": name, "adopted": key[1], "count": 0, "quiet": 0})
+            info["count"] += 1
+            info["quiet"] += int(state.startswith(("S", "I")) and float(cpu) == 0)
         label = owners.get(int(group))
         if not label:
             label = next((title for marker, title in [
@@ -111,5 +113,5 @@ def processes(jobs):
     for row in rows:
         row.update(cpu=round(row["cpu"], 1), mb=round(row["mb"]))
     return {"processes": sorted(rows, key=lambda row: (-row["cpu"], -row["mb"]))[:8],
-            "helpers": [{"name": name, "adopted": adopted, "count": count}
-                        for (name, adopted), count in sorted(helpers.items())]}
+            "helpers": [helpers[k] for k in sorted(helpers)],
+            "active": [row for row in rows if row["name"] in owners.values()]}
