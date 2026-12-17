@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Submit a foreground job or inspect this user's build queue."""
+import argparse
+import json
+from pathlib import Path
+import sys
+from scheduler import change, directory, run, transaction
+
+
+def field(value):
+    if not value.strip() or len(value) > 72 or not value.isprintable():
+        raise argparse.ArgumentTypeError("Use 1–72 printable characters")
+    return value.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    submit = commands.add_parser("run")
+    submit.add_argument("--project", type=field, default=Path.cwd().name or "Local")
+    submit.add_argument("--agent", type=field, default="Terminal")
+    submit.add_argument("--label", type=field, required=True)
+    submit.add_argument("argv", nargs=argparse.REMAINDER)
+    for action in ("status", "pause", "resume", "serve"):
+        commands.add_parser(action)
+    for action in ("first", "hold", "release", "cancel"):
+        commands.add_parser(action).add_argument("id")
+    args = parser.parse_args()
+    home = directory()
+    if args.action == "run":
+        argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        if not argv:
+            parser.error("Supply -- followed by a command")
+        return run(home, args.project, args.agent, args.label, argv)
+    if args.action == "serve":
+        from dashboard import serve
+        serve(home)
+    elif args.action == "status":
+        with transaction(home) as state:
+            print(json.dumps(state, indent=2))
+    else:
+        try:
+            change(home, args.action, getattr(args, "id", ""))
+        except ValueError as exc:
+            parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
