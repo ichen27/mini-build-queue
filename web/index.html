@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini Build Queue</title><link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><nav><img src="/mark.svg" width="34" alt="">Mini Build Queue<span id="live">Connecting</span></nav></header>
+<main>
+<div class="heading"><div><h1>Build queue</h1><p id="summary">Checking the host…</p></div><button id="pause" disabled>Pause queue</button></div>
+<p id="notice" role="alert" hidden></p>
+<div class="cards" id="cards"></div>
+<div class="meta" id="meta"></div>
+<div class="columns">
+<div>
+<section><h2>Now running <span id="capacity"></span></h2><div id="current"></div></section>
+<section><h2>Up next <span id="count"></span></h2><div id="waiting"></div></section>
+<section><h2>Recent builds</h2><div id="history"></div></section>
+</div>
+<aside>
+<section><h2>Top processes</h2>
+<table><thead><tr><th>Process</th><th>CPU</th><th>RSS</th></tr></thead><tbody id="processes"></tbody></table>
+<p class="note">100% CPU represents one core. Shared memory can appear in several processes.</p></section>
+<section><h2>Runtime helpers</h2><div id="helpers"></div>
+<p class="note">Quiet means sleeping with 0% CPU in this sample. Parent PID 1 can mean a background service or a process whose parent exited. Counts alone don’t indicate a problem.</p></section>
+</aside>
+</div>
+<footer>One build at a time · Direct commands outside the queue are unmanaged.</footer>
+</main><script src="/app.js"></script>
+</body></html>
