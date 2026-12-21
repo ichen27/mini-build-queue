@@ -5,9 +5,14 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 GIB = 1024**3
 MAC = sys.platform == "darwin"
+WARNING_SECONDS = 10
+MAX_SAMPLE_GAP = 4
+MIN_HEADROOM = 2 * GIB
+MAX_SWAP_IN = 16 * 1024**2
 
 
 def read(*args):
@@ -30,12 +35,87 @@ def outside_builds(names):
                    Path(s.strip()).name in {"xcodebuild", "wasm-opt", "swift-frontend"}})
 
 
-def blockers(home):
+def idle_percent():
+    # iostat's first row averages everything since boot. Use the live interval.
+    stats = read("/usr/sbin/iostat", "-c", "2", "-w", "1").splitlines()
+    if len(stats) >= 4:
+        try:
+            idle = int(stats[-1].split()[-4])
+            if 0 <= idle <= 100:
+                return idle
+        except (IndexError, ValueError):
+            pass
+    return None
+
+
+def pages(vm, name):
+    match = re.search(r"^" + re.escape(name) + r":[ \t]+(\d+)\.?[ \t]*$", vm, re.M)
+    return int(match[1]) if match else None
+
+
+def memory_bytes(vm):
+    size = re.search(r"page size of (\d+) bytes", vm)
+    total = read("/usr/sbin/sysctl", "-n", "hw.memsize")
+    parts = [pages(vm, name) for name in
+             ("Anonymous pages", "Pages wired down", "Pages occupied by compressor")]
+    if not size or not total.isdecimal() or None in parts:
+        return None
+    page = int(size[1])
+    if page in (4096, 16384) and int(total) > 0:
+        return page, sum(parts) * page, int(total)
+    return None
+
+
+class WarningWindow:
+    """Evidence belongs only to the runner at the head of the queue."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.start = self.last = None
+
+    @property
+    def ready(self):
+        return self.start is not None and self.last - self.start >= WARNING_SECONDS
+
+    def check(self, idle):
+        vm = read("/usr/bin/vm_stat")
+        memory = memory_bytes(vm)
+        swap_in, swap_out = pages(vm, "Swapins"), pages(vm, "Swapouts")
+        now = time.monotonic()
+        if memory is None or None in (idle, swap_in, swap_out):
+            self.reset()
+            return "waiting for CPU and memory readings"
+        page, used, total = memory
+        if total - used < MIN_HEADROOM:
+            self.reset()
+            return "less than 2 GiB estimated headroom"
+        if idle < 50:
+            self.reset()
+            return "less than 50% CPU idle"
+        if self.last is not None:
+            if not 0 < now - self.last <= MAX_SAMPLE_GAP:
+                self.reset()
+            elif (swap_out != self.swap_out or swap_in < self.last_in or
+                  (swap_in - self.first_in) * page > MAX_SWAP_IN):
+                self.reset()
+                return "swap activity or counter reset"
+        if self.start is None:
+            self.start, self.first_in, self.swap_out = now, swap_in, swap_out
+        self.last, self.last_in = now, swap_in
+        if not self.ready:
+            return f"checking CPU, memory and swap for {WARNING_SECONDS}s"
+        return None
+
+
+def blockers(home, window=None):
     reasons = []
     if MAC:
         level = pressure()
-        if level != "normal":
-            reasons.append("Memory pressure " + level)
+        if level == "warning" and window is not None:
+            idle = idle_percent()
+            level = pressure()  # Do not rely on the reading before iostat slept.
         for path, label in [("/", "System"), (home, "Queue volume")]:
             if shutil.disk_usage(path).free < 10 * GIB:
                 reasons.append(label + " below 10 GiB free")
@@ -49,6 +129,15 @@ def blockers(home):
             reasons.append("External Unity batch")
         if os.getloadavg()[0] > 2 * (os.cpu_count() or 1):
             reasons.append("High one-minute load")
+        if level == "warning" and window is not None and not reasons:
+            detail = window.check(idle)
+            if detail:
+                reasons.append("Memory pressure warning · " + detail)
+        else:
+            if window is not None:
+                window.reset()
+            if level != "normal":
+                reasons.append("Memory pressure " + level)
     return reasons
 
 
@@ -64,22 +153,16 @@ def hardware(home):
               "cpu": None, "gpu": None, "swap": None, "ram": None, "total": None}
     if not MAC:
         return result
-    vm = read("/usr/bin/vm_stat")
-    page = number(r"page size of (\d+)", vm)
-    total = number(r"(\d+)", read("/usr/sbin/sysctl", "-n", "hw.memsize"), 1/GIB)
-    parts = [number(re.escape(k) + r":\s+(\d+)", vm) for k in
-             ["Anonymous pages", "Pages wired down", "Pages occupied by compressor"]]
-    if page and total and None not in parts:
-        result.update(ram=round(sum(parts)*page/GIB, 1), total=total)
+    memory = memory_bytes(read("/usr/bin/vm_stat"))
+    if memory:
+        _, used, total = memory
+        result.update(ram=round(used/GIB, 1), total=round(total/GIB, 1))
     result["swap"] = number(r"used =\s*([0-9.]+)M", read("/usr/sbin/sysctl", "-n", "vm.swapusage"), 1/1024)
     result["gpu"] = number(r'"Device Utilization %"\s*=\s*(\d+)',
                            read("/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"))
-    stats = read("/usr/sbin/iostat", "-c", "2", "-w", "1").splitlines()
-    if len(stats) >= 4:
-        try:
-            result["cpu"] = 100 - int(stats[-1].split()[-4])
-        except (IndexError, ValueError):
-            pass
+    idle = idle_percent()
+    if idle is not None:
+        result["cpu"] = 100 - idle
     return result
 
 

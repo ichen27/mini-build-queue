@@ -2,6 +2,7 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,10 +23,11 @@ class QueueTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
+        self.enterContext(patch.dict(os.environ, MBQ_DIR=str(self.home)))
 
     def start(self, label, source):
         # Independent processes exercise actual locks, with a deterministic host.
-        script = ("import runpy,monitor; monitor.blockers=lambda _: []; "
+        script = ("import runpy,monitor; monitor.blockers=lambda home,window: []; "
                   f"runpy.run_path({str(CLI)!r},run_name='__main__')")
         env = dict(os.environ, MBQ_DIR=str(self.home), MBQ_PARENT="")
         proc = subprocess.Popen([sys.executable, "-c", script, "run", "--label", label,
@@ -80,16 +82,62 @@ class QueueTest(unittest.TestCase):
 
     def test_pressure_and_recovery(self):
         key = q.submit(self.home, "project", "worker", "build")
+        window = monitor.WarningWindow()
         with (self.home/"build.lock").open("a") as slot:
             with patch.object(monitor, "blockers", return_value=["low disk"]):
-                self.assertIsNone(q.launch(self.home, key, ["unused"], slot))
+                self.assertIsNone(q.launch(self.home, key, ["unused"], slot, window))
             with q.transaction(self.home) as state:
                 self.assertEqual(q.find(state, key)["reason"], "low disk")
             with patch.object(monitor, "blockers", return_value=[]):
-                self.assertEqual(q.launch(self.home, key, ["./nonexistent-binary"], slot), 127)
+                self.assertEqual(q.launch(self.home, key, ["./nonexistent-binary"], slot, window), 127)
         key = q.submit(self.home, "project", "worker", "other")
         with patch.object(q, "alive", return_value=False), q.transaction(self.home) as state:
             self.assertEqual(q.find(state, key)["status"], "interrupted")
+
+    def test_hold_during_sampling_discards_warning_window(self):
+        key = q.submit(self.home, "project", "worker", "build")
+        window = monitor.WarningWindow()
+
+        def hold_before_dispatch(home, sample):
+            sample.start, sample.last = 0, monitor.WARNING_SECONDS
+            q.change(home, "hold", key)
+            return []
+
+        with ((self.home/"build.lock").open("a") as slot,
+              patch.object(monitor, "blockers", side_effect=hold_before_dispatch),
+              patch.object(q.subprocess, "Popen") as popen):
+            self.assertIsNone(q.launch(self.home, key, ["unused"], slot, window))
+            popen.assert_not_called()
+            self.assertFalse(window.ready)
+            self.wait_for("build", "held")
+
+    def test_signal_during_sampling_never_starts_command(self):
+        def interrupt(*_):
+            signal.raise_signal(signal.SIGTERM)
+            return []
+
+        with (patch.dict(os.environ, MBQ_PARENT=""),
+              patch.object(monitor, "blockers", side_effect=interrupt),
+              patch.object(q.subprocess, "Popen") as popen):
+            self.assertEqual(q.run(self.home, "project", "worker", "build", ["unused"]), 130)
+            popen.assert_not_called()
+            self.wait_for("build", "cancelled")
+
+    def test_warning_start_recorded_without_bypassing_exclusion(self):
+        first = q.submit(self.home, "project", "worker", "first")
+        second = q.submit(self.home, "project", "worker", "second")
+        window = monitor.WarningWindow()
+        window.start, window.last = 0, monitor.WARNING_SECONDS
+        with ((self.home/"build.lock").open("a") as slot,
+              patch.object(monitor, "blockers", return_value=[]) as sample,
+              patch.object(q.subprocess, "Popen") as popen):
+            popen.return_value.pid = os.getpid()
+            q.launch(self.home, first, ["unused"], slot, window)
+            job = self.wait_for("first", "running")
+            self.assertTrue(job["started_under_warning"])
+            self.assertIsNone(q.launch(self.home, second, ["unused"], slot, monitor.WarningWindow()))
+            sample.assert_called_once_with(self.home, window)
+            popen.assert_called_once()
 
     def test_external_detection(self):
         self.assertEqual(monitor.outside_builds(["/test/xcodebuild", "/usr/bin/wasm-opt",

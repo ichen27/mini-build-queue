@@ -105,19 +105,21 @@ def eligible(state, key):
             and next((j["id"] for j in jobs if j["status"] == "queued"), None) == key)
 
 
-def launch(home, key, argv, slot):
+def launch(home, key, argv, slot, window, interrupted=lambda: False):
     # Two checks keep the queue responsive while the head samples the host.
     with transaction(home) as state:
         job = find(state, key)
         if not job or job["status"] not in WAITING:
             return 130
         if not eligible(state, key):
+            window.reset()
             return None
     try:
         fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        window.reset()
         return None
-    reasons = monitor.blockers(home)
+    reasons = monitor.blockers(home, window)
     with transaction(home) as state:
         if eligible(state, key):
             job = find(state, key)
@@ -126,6 +128,10 @@ def launch(home, key, argv, slot):
                 print("Deferred:", reason, file=sys.stderr, flush=True)
             job["reason"] = reason
             if not reasons:
+                # A signal can arrive while iostat is sampling outside the state lock.
+                if interrupted():
+                    finish(job, "cancelled", 130)
+                    return 130
                 try:
                     child = subprocess.Popen(argv, start_new_session=True, pass_fds=(slot.fileno(),),
                                              env={**os.environ, "MBQ_PARENT": key})
@@ -134,7 +140,11 @@ def launch(home, key, argv, slot):
                     finish(job, "failed", 127)
                     return 127
                 job.update(status="running", started=time.time(), pgid=child.pid)
+                if window.ready:
+                    job["started_under_warning"] = True
                 return child
+        else:
+            window.reset()
     fcntl.flock(slot, fcntl.LOCK_UN)
     return None
 
@@ -152,6 +162,7 @@ def run(home, project, agent, label, argv):
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     old = {sig: signal.signal(sig, stop) for sig in signals}
     key = submit(home, project, agent, label)
+    window = monitor.WarningWindow()
     print(f"[{key}] Queued · {project} / {label}", file=sys.stderr, flush=True)
     try:
         with (home / "build.lock").open("a") as slot:
@@ -162,7 +173,7 @@ def run(home, project, agent, label, argv):
                         if job and job["status"] in WAITING:
                             finish(job, "cancelled", 130)
                     return 130
-                child = launch(home, key, argv, slot)
+                child = launch(home, key, argv, slot, window, lambda: interrupted)
                 if isinstance(child, int):
                     return child
                 if child is not None:
