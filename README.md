@@ -49,15 +49,38 @@ Xcode project directory, for example, run
 - Jobs submitted outside the wrapper are unmanaged. On macOS the runner waits
   for detected Xcode builds, Swift frontend processes, wasm-opt and batch Unity
   jobs. Detection is best effort. External commands can start at any time.
-- New work waits if macOS memory pressure is elevated or unavailable, either
+- New work waits if macOS reports critical or unknown memory pressure, either
   the system or state volume has less than 10 GiB available, or one-minute
-  load exceeds twice the CPU count. These are initial heuristics, not limits
-  on a running job. Check the reason in the queue if a job keeps waiting.
+  load exceeds twice the CPU count. A memory warning triggers the extra checks
+  below. The queue never stops a running job because of later pressure.
 - Telemetry updates on demand. Memory estimates sum anonymous, wired and
   compressed physical pages. CPU per process is in core equivalents. Groups
   use the submitted process group where possible. RSS can double-count shared
   pages. Some devices do not report GPU utilization. Helper counts are
   observations only. Quiet workers and processes with parent PID 1 may be needed.
+
+### Starting during a memory warning
+
+macOS can keep reporting a warning while CPU capacity is available and swap
+activity has stopped. When the slot is free, the first eligible runner can start
+under a warning after at least 10 seconds of samples that meet all these checks.
+
+- At least 50% CPU idle in each one-second measurement.
+- At least 2 GiB of estimated headroom on each sample. This estimate subtracts
+  anonymous, wired and physical compressor pages from total RAM. It can include
+  reclaimable cache, and the next build may need more memory.
+- No new swap-outs and at most 16 MiB of swap-ins across the whole window.
+  The amount already on disk does not establish current paging activity.
+
+Missing readings, counter resets, gaps over four seconds, other blockers
+or loss of the first position restart observation. Normal pressure needs no
+extra sampling. All paths keep the same single build lock. Check the first
+waiting job for the current reason. The dashboard and `mbq status` mark jobs
+that started during a warning (`started_under_warning`).
+
+After an upgrade, existing runners keep the policy they loaded at submission.
+Let them finish. Refresh the dashboard to load the updated display. Restarting
+the dashboard alone cannot change an existing runner's admission checks.
 
 ## Configuration and trust
 

@@ -55,13 +55,14 @@ function renderMetrics(m) {
   }));
 }
 
-function jobRow(j, now, metrics) {
+function jobRow(j, now, metrics, next) {
   const row = el('div',undefined,'job'), text = el('div');
   const when = j.ended ? new Date(j.ended*1000).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) :
     j.started ? 'Running' : j.status === 'held' ? 'On hold' : 'Waiting';
   text.append(el('b', j.project + ' · ' + j.label), el('small', j.agent + ' · ' + when +
     ' · ' + duration((j.ended || now) - (j.started || j.submitted))));
-  if (j.reason) text.append(el('p',j.reason));
+  if (j.reason && (j.started || j === next)) text.append(el('p',j.reason));
+  if (j.started_under_warning) text.append(el('p','Started during a memory warning after 10s of stable readings.'));
   if (j.started && !j.ended) {
     const p = metrics.active?.find(item => item.name === j.project + ' · ' + j.agent);
     if (p) text.append(el('p', p.cpu + '% CPU · ' + p.mb + ' MiB RSS · ' + p.count + ' processes'));
@@ -90,12 +91,16 @@ function render({paused: isPaused, jobs, now, metrics}) {
   const running = jobs.filter(j => j.started && !j.ended);
   const waiting = jobs.filter(j => !j.started && !j.ended);
   const history = jobs.filter(j => j.ended).slice(0,10);
-  const blockers = metrics.blockers || [];
+  // Only the waiting runner has the live admission decision and its sample history.
+  const next = !paused && !running.length && waiting.find(j => j.status === 'queued');
+  const blockers = !paused && !running.length && !next ? metrics.blockers || [] : [];
   $('pause').disabled = false;
   $('pause').textContent = paused ? 'Resume queue' : 'Pause queue';
   $('summary').textContent = paused ? 'Paused · Active builds can finish.' :
     running.length ? 'One build running · ' + waiting.length + ' waiting' :
-    blockers.length ? 'New builds deferred' : waiting.length ? 'Checking the next build' : 'Ready for the next build';
+    next ? (next.reason ? 'New builds deferred' : 'Checking the next build') :
+    waiting.length ? 'All waiting builds are on hold' :
+    blockers.length ? 'Host checks pending' : 'Ready for the next build';
   $('capacity').textContent = running.length + ' / 1';
   $('count').textContent = waiting.length;
   const empty = el('div',undefined,'empty');
@@ -103,14 +108,15 @@ function render({paused: isPaused, jobs, now, metrics}) {
     el('p',paused ? 'Resume to allow new starts.' : 'Submit from a terminal with mbq run --label "Build" -- <command>'));
   for (const [id, rows, blank] of [['current',running,empty],['waiting',waiting,el('p','No builds waiting.','empty')],
     ['history',history,el('p','Completed builds will appear here.','empty')]]) {
-    $(id).replaceChildren(...(rows.length ? rows.map(j => jobRow(j,now,metrics)) : [blank]));
+    $(id).replaceChildren(...(rows.length ? rows.map(j => jobRow(j,now,metrics,next)) : [blank]));
   }
   renderMetrics(metrics);
   const stale = metrics.at && now-metrics.at > 30;
   $('live').textContent = stale ? 'Stale metrics' : metrics.at ? 'Live · '+new Date(metrics.at*1000).toLocaleTimeString() : 'Sampling…';
   $('live').className = stale ? 'bad' : '';
   $('notice').hidden = !blockers.length;
-  $('notice').textContent = blockers.join(' · ');
+  $('notice').textContent = blockers.map(reason => reason === 'Memory pressure warning' ?
+    'Memory warning. The next build needs 10s of stable CPU, memory and swap readings.' : reason).join(' · ');
 }
 
 async function refresh() {
